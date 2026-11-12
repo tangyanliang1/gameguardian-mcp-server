@@ -1784,26 +1784,24 @@ func (s *GGSession) XorSearch(value []byte, t MemType, region string, rstart, re
 	kCount := map[uint32]int{}
 	kSamples := map[uint32][]uintptr{}
 	buf := make([]byte, 64*1024)
+	keyAt := func(b []byte, off int) uint32 {
+		if t.Size == 4 {
+			return binary.LittleEndian.Uint32(b[off:]) ^ binary.LittleEndian.Uint32(value)
+		}
+		return uint32(binary.LittleEndian.Uint64(b[off:]) ^ binary.LittleEndian.Uint64(value))
+	}
 	for _, seg := range segs {
 		addr := alignUp(seg.Start, align)
-		for addr+uintptr(len(buf)) <= seg.End {
-			if s.Mem.ReadAt(addr, buf) != nil {
-				break
-			}
-			for off := 0; off+align <= len(buf); off += align {
-				var k uint32
-				if t.Size == 4 {
-					k = binary.LittleEndian.Uint32(buf[off:]) ^ binary.LittleEndian.Uint32(value)
-				} else {
-					k = uint32(binary.LittleEndian.Uint64(buf[off:]) ^ binary.LittleEndian.Uint64(value))
-				}
+		eachMemChunk(s.Mem, addr, seg.End, buf, func(chunkAddr uintptr, b []byte) bool {
+			for off := 0; off+align <= len(b); off += align {
+				k := keyAt(b, off)
 				kCount[k]++
 				if len(kSamples[k]) < 5 {
-					kSamples[k] = append(kSamples[k], addr+uintptr(off))
+					kSamples[k] = append(kSamples[k], chunkAddr+uintptr(off))
 				}
 			}
-			addr += uintptr(len(buf))
-		}
+			return true
+		})
 	}
 	total := 0
 	for _, n := range kCount {
@@ -1837,36 +1835,24 @@ func (s *GGSession) XorSearch(value []byte, t MemType, region string, rstart, re
 	if len(arr) > 0 {
 		res.BestKey = arr[0].k
 		res.BestCount = arr[0].n
-		// 候选 = 众数K的地址(可能还有其他高频K, 但先取众数)
-		cands := kSamples[res.BestKey]
-		// 重新收集众数K的全部地址
+		// 候选 = 众数K的全部地址
 		var all []uintptr
+		stopped := false
 		for _, seg := range segs {
 			addr := alignUp(seg.Start, align)
-			for addr+uintptr(len(buf)) <= seg.End {
-				if s.Mem.ReadAt(addr, buf) != nil {
-					break
-				}
-				for off := 0; off+align <= len(buf); off += align {
-					var k uint32
-					if t.Size == 4 {
-						k = binary.LittleEndian.Uint32(buf[off:]) ^ binary.LittleEndian.Uint32(value)
-					} else {
-						k = uint32(binary.LittleEndian.Uint64(buf[off:]) ^ binary.LittleEndian.Uint64(value))
-					}
-					if k == res.BestKey {
-						all = append(all, addr+uintptr(off))
+			eachMemChunk(s.Mem, addr, seg.End, buf, func(chunkAddr uintptr, b []byte) bool {
+				for off := 0; off+align <= len(b); off += align {
+					if keyAt(b, off) == res.BestKey {
+						all = append(all, chunkAddr+uintptr(off))
 						if len(all) >= cfg.SearchMaxResults {
-							break
+							stopped = true
+							return false
 						}
 					}
 				}
-				if len(all) >= cfg.SearchMaxResults {
-					break
-				}
-				addr += uintptr(len(buf))
-			}
-			if len(all) >= cfg.SearchMaxResults {
+				return true
+			})
+			if stopped {
 				break
 			}
 		}
@@ -1874,12 +1860,10 @@ func (s *GGSession) XorSearch(value []byte, t MemType, region string, rstart, re
 			Pid: s.Pid, Type: t, Aligned: true, Candidates: all,
 			Segs: segs, XorKey: &res.BestKey,
 		}
-		_ = cands
 		res.Tip = fmt.Sprintf("最佳密钥K=0x%x (%d个地址)。游戏内变值后再次 Xor搜索新值+refine=true, K不变的地址即真身", res.BestKey, len(all))
 	}
 	return res, nil
 }
-
 type ResultSnapshot struct {
 	ID        string   `json:"id"`        // 快照名
 	Pid       int      `json:"pid"`       // 目标进程
@@ -2225,4 +2209,31 @@ func (s *GGSession) AnalyzeResults(maxScan int, gap uint64) *AnalyzeResult {
 		res.RangeTop = append(res.RangeTop, fmt.Sprintf("0x%x-0x%x: %d个", b.key*binSize, (b.key+1)*binSize, b.n))
 	}
 	return res
+}
+
+// eachMemChunk 按 len(buf) 大小逐块遍历 [start,end) 读取, 尾块按实际剩余长度处理.
+// 返回 false 表示读失败或 fn 主动要求停止.
+//
+// 修复 (2026-11-12 真机): upstream 的搜索循环写成 "for addr+len(buf) <= seg.End",
+// 只扫"完整 64KB 块", 于是 (a) 段尾不足 64KB 的部分漏扫, (b) 整个 <64KB 的小段
+// (如 Go/Unity 的 .data 小段、游戏的小匿名段) 被整段跳过. 复现: demo 程序的 .data
+// 段只有 0x140000-0x14a000(40KB), 段内 float 678.25 精确搜索能中、range/xor 搜索
+// 却 0 命中. 精确搜索 ExactSearch 本来就有尾块处理, 这里抽成公共函数供
+// gg_search_range / gg_search_xor 使用.
+func eachMemChunk(m *MemIO, start, end uintptr, buf []byte, fn func(addr uintptr, b []byte) bool) bool {
+	addr := start
+	for addr < end {
+		n := len(buf)
+		if rem := int(end - addr); rem < n {
+			n = rem
+		}
+		if m.ReadAt(addr, buf[:n]) != nil {
+			return false
+		}
+		if !fn(addr, buf[:n]) {
+			return false
+		}
+		addr += uintptr(n)
+	}
+	return true
 }

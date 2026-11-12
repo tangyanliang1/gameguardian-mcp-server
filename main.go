@@ -720,7 +720,7 @@ func handleTool(name string, args map[string]interface{}) (interface{}, error) {
 			return nil, err
 		}
 		query := strings.ToLower(getStr(args, "query"))
-		var out []ProcInfo
+		out := make([]ProcInfo, 0, len(procs))
 		for _, p := range procs {
 			if query != "" && !strings.Contains(strings.ToLower(p.Name), query) &&
 				!strings.Contains(strings.ToLower(p.Cmdline), query) {
@@ -1052,18 +1052,14 @@ func handleTool(name string, args map[string]interface{}) (interface{}, error) {
 		buf := make([]byte, 64*1024)
 		for _, seg := range segs {
 			addr := alignUp(seg.Start, t.Size)
-			for addr+uintptr(len(buf)) <= seg.End {
-				if session.Mem.ReadAt(addr, buf) != nil {
-					break
-				}
-				for i := 0; i+int(t.Size) <= len(buf); i += int(t.Size) {
-					b := buf[i : i+int(t.Size)]
-					if bytesRange(b, minB, maxB, t) {
-						found = append(found, addr+uintptr(i))
+			eachMemChunk(session.Mem, addr, seg.End, buf, func(chunkAddr uintptr, b []byte) bool {
+				for i := 0; i+int(t.Size) <= len(b); i += int(t.Size) {
+					if bytesRange(b[i:i+int(t.Size)], minB, maxB, t) {
+						found = append(found, chunkAddr+uintptr(i))
 					}
 				}
-				addr += uintptr(len(buf))
-			}
+				return true
+			})
 		}
 		session.Search = &SearchState{Pid: session.Pid, Type: t, Aligned: true, Candidates: found, Segs: segs}
 		return map[string]interface{}{"found": len(found)}, nil
